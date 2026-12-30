@@ -4,7 +4,23 @@ use std::time::Duration;
 
 use axum::{http::StatusCode, response::IntoResponse};
 use axum_extra::extract::Multipart;
-use tracing::info;
+use tracing::{info, warn};
+
+/// The RP2040 bootloader drive, addressed by label so that no other USB drive is touched.
+const UF2_DEVICE: &str = "/dev/disk/by-label/RPI-RP2";
+const MOUNT_POINT: &str = "/mnt/uf2";
+
+/// Must match the sudoers rule in pedalboard-os (`sudoers/pedalboard-os`) exactly.
+/// `pedalboard` is the user the bridge service runs as.
+const MOUNT_COMMAND: [&str; 7] = [
+    "mount",
+    "-t",
+    "vfat",
+    "-o",
+    "uid=pedalboard,gid=pedalboard,nosuid,nodev,noexec",
+    UF2_DEVICE,
+    MOUNT_POINT,
+];
 
 /// Handler for POST /flash — accepts UF2 firmware upload.
 pub async fn handle_flash(mut multipart: Multipart) -> impl IntoResponse {
@@ -34,53 +50,47 @@ pub async fn handle_flash(mut multipart: Multipart) -> impl IntoResponse {
 
     info!("Flash: received {} bytes", data.len());
 
+    // Check the permission first, so the error is clear and comes without waiting.
+    if let Err(e) = sudo(&[&["-l"], &MOUNT_COMMAND[..]].concat()) {
+        warn!("Flash: not allowed to mount: {e}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "bridge is not allowed to mount the UF2 drive (is pedalboard-os up to date?): {e}"
+            ),
+        );
+    }
+
     // Wait for UF2 drive to appear.
-    let uf2_dev = match wait_for_uf2_drive().await {
-        Some(dev) => dev,
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "UF2 drive not found (is device in bootloader mode?)".to_string(),
-            );
-        }
-    };
+    if !wait_for_uf2_drive().await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UF2 drive not found (is device in bootloader mode?)".to_string(),
+        );
+    }
 
-    // Mount the drive.
-    let mount_path = "/mnt/uf2";
-    let _ = std::fs::create_dir_all(mount_path);
-
-    let mount_result = Command::new("sudo")
-        .args(["mount", "-o", "uid=1000,gid=1000", &uf2_dev, mount_path])
-        .output();
-
-    if let Err(e) = mount_result {
+    if let Err(e) = sudo(&MOUNT_COMMAND) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("mount failed: {e}"),
         );
     }
-    let mount_output = mount_result.unwrap();
-    if !mount_output.status.success() {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!(
-                "mount failed: {}",
-                String::from_utf8_lossy(&mount_output.stderr)
-            ),
-        );
+
+    let uf2_path = Path::new(MOUNT_POINT).join("firmware.uf2");
+    let written = std::fs::write(&uf2_path, &data);
+    let _ = Command::new("sync").status();
+
+    // The RP2040 reboots once it has the whole file, so the drive may already be gone.
+    if let Err(e) = sudo(&["umount", MOUNT_POINT]) {
+        warn!("Flash: unmount failed: {e}");
     }
 
-    // Write the UF2 file.
-    let uf2_path = Path::new(mount_path).join("firmware.uf2");
-    if let Err(e) = std::fs::write(&uf2_path, &data) {
+    if let Err(e) = written {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("write failed: {e}"),
         );
     }
-
-    // Sync.
-    let _ = Command::new("sync").status();
 
     info!("Flash: written {} bytes to {:?}", data.len(), uf2_path);
     (
@@ -89,53 +99,28 @@ pub async fn handle_flash(mut multipart: Multipart) -> impl IntoResponse {
     )
 }
 
-/// Wait up to 15 seconds for the RPI-RP2 UF2 drive to appear.
-async fn wait_for_uf2_drive() -> Option<String> {
-    for _ in 0..30 {
-        // Look for RP2040 boot drive by label.
-        if let Ok(entries) = glob::glob("/dev/disk/by-label/RPI-RP2*") {
-            for entry in entries.flatten() {
-                if let Ok(resolved) = std::fs::canonicalize(&entry) {
-                    return Some(resolved.to_string_lossy().to_string());
-                }
-            }
-        }
-
-        // Fallback: common device paths.
-        for dev in &["/dev/sda1", "/dev/sdb1"] {
-            if Path::new(dev).exists() {
-                return Some(dev.to_string());
-            }
-        }
-
-        tokio::time::sleep(Duration::from_millis(500)).await;
+/// Run a command with `sudo -n`, which fails instead of asking for a password.
+fn sudo(args: &[&str]) -> Result<(), String> {
+    let output = Command::new("sudo")
+        .arg("-n")
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("{} ({})", stderr.trim(), output.status))
     }
-    None
 }
 
-/// Glob helper (inline, avoids adding a dependency).
-mod glob {
-    use std::path::PathBuf;
-
-    pub fn glob(pattern: &str) -> Result<impl Iterator<Item = Result<PathBuf, ()>>, ()> {
-        // Simple glob for /dev/disk/by-label/RPI-RP2*
-        let dir = std::path::Path::new(pattern).parent().ok_or(())?;
-        let prefix = std::path::Path::new(pattern)
-            .file_name()
-            .ok_or(())?
-            .to_string_lossy()
-            .trim_end_matches('*')
-            .to_string();
-
-        let entries = std::fs::read_dir(dir).map_err(|_| ())?;
-        Ok(entries.filter_map(move |e| {
-            let entry = e.ok()?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(&prefix) {
-                Some(Ok(entry.path()))
-            } else {
-                None
-            }
-        }))
+/// Wait up to 15 seconds for the RP2040 bootloader drive to appear.
+async fn wait_for_uf2_drive() -> bool {
+    for _ in 0..30 {
+        if Path::new(UF2_DEVICE).exists() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    false
 }
