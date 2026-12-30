@@ -346,9 +346,11 @@ async fn supervise_modhost(bridge: Arc<Mutex<BridgeState>>, addr: String) {
                     warn!("mod-host: {e} (no audio, will retry)");
                 }
                 failed = true;
+                // Retry quickly: at boot MOD UI would otherwise get the
+                // connection first, and mod-host serves only one client.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 
