@@ -153,12 +153,30 @@ impl AudioEngine {
         self.active_snapshot.as_deref()
     }
 
+    /// Number of plugins loaded in mod-host (0 until the rig is loaded).
+    pub fn loaded_plugins(&self) -> usize {
+        if self.rig_loaded {
+            self.config.plugins.len()
+        } else {
+            0
+        }
+    }
+
+    /// Forget the loaded rig, e.g. because mod-host was restarted.
+    pub fn reset(&mut self) {
+        self.rig_loaded = false;
+        self.active_snapshot = None;
+    }
+
     /// Load the full rig at boot: add all plugins, make connections, load models.
     pub async fn load_rig(
         &mut self,
         modhost: &mut ModHostClient,
     ) -> Result<(), crate::modhost::Error> {
         info!("Audio: loading rig ({} plugins)", self.config.plugins.len());
+
+        // A failure below leaves an incomplete rig.
+        self.reset();
 
         // Remove any existing plugins.
         modhost.remove_all().await?;
@@ -425,6 +443,21 @@ snapshots:
 "#,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn plugins_count_as_loaded_only_after_loading() {
+        let mut engine = AudioEngine::new(sample_config());
+        assert_eq!(engine.loaded_plugins(), 0);
+
+        engine.rig_loaded = true;
+        engine.active_snapshot = Some("Clean".into());
+        assert_eq!(engine.loaded_plugins(), 4);
+
+        let mut modhost = ModHostClient::disconnected();
+        assert!(engine.load_rig(&mut modhost).await.is_err());
+        assert_eq!(engine.loaded_plugins(), 0);
+        assert_eq!(engine.active_snapshot_name(), None);
     }
 
     #[test]
