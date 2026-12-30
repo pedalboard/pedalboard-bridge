@@ -281,7 +281,7 @@ async fn main() {
             "/monitor",
             get(websocket::handle_monitor).with_state(ws_state),
         )
-        .route("/flash", post(flash::handle_flash))
+        .route("/flash", get(flash::handle_check).post(flash::handle_flash))
         .route("/deploy", post(deploy::handle_deploy))
         .route("/mode", get(mode::handle_mode).post(mode::handle_mode))
         .with_state(bridge_state)

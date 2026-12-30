@@ -22,6 +22,30 @@ const MOUNT_COMMAND: [&str; 7] = [
     MOUNT_POINT,
 ];
 
+/// Handler for GET /flash: can this bridge flash? Lets the CLI find out before it
+/// switches the controller to its bootloader, where it stays if flashing fails.
+pub async fn handle_check() -> impl IntoResponse {
+    match check_ready() {
+        Ok(()) => (StatusCode::OK, "ready\n".to_string()),
+        Err(e) => {
+            warn!("Flash: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, e)
+        }
+    }
+}
+
+/// Check everything that flashing needs, except the drive itself.
+fn check_ready() -> Result<(), String> {
+    if !Path::new(MOUNT_POINT).is_dir() {
+        return Err(format!(
+            "{MOUNT_POINT} does not exist (is pedalboard-os up to date?)"
+        ));
+    }
+    sudo(&[&["-l"], &MOUNT_COMMAND[..]].concat()).map_err(|e| {
+        format!("bridge is not allowed to mount the UF2 drive (is pedalboard-os up to date?): {e}")
+    })
+}
+
 /// Handler for POST /flash — accepts UF2 firmware upload.
 pub async fn handle_flash(mut multipart: Multipart) -> impl IntoResponse {
     // Extract firmware file from multipart form.
@@ -50,15 +74,10 @@ pub async fn handle_flash(mut multipart: Multipart) -> impl IntoResponse {
 
     info!("Flash: received {} bytes", data.len());
 
-    // Check the permission first, so the error is clear and comes without waiting.
-    if let Err(e) = sudo(&[&["-l"], &MOUNT_COMMAND[..]].concat()) {
-        warn!("Flash: not allowed to mount: {e}");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!(
-                "bridge is not allowed to mount the UF2 drive (is pedalboard-os up to date?): {e}"
-            ),
-        );
+    // Check first, so the error is clear and comes without waiting.
+    if let Err(e) = check_ready() {
+        warn!("Flash: {e}");
+        return (StatusCode::INTERNAL_SERVER_ERROR, e);
     }
 
     // Wait for UF2 drive to appear.
