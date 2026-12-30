@@ -38,7 +38,6 @@ pub struct BridgeState {
     pub modhost: ModHostClient,
     pub audio_engine: Option<AudioEngine>,
     pub mode: Mode,
-    pub modhost_addr: String,
     /// JACK MIDI sender for PE SysEx to firmware.
     pub midi_tx: Option<Arc<crate::jack_midi::JackMidi>>,
     /// SysEx broadcast receiver for firmware replies.
@@ -115,7 +114,7 @@ mod tests {
 }
 /// Handler for /mode endpoint.
 /// GET:             returns current mode ("studio" or "gig").
-/// POST ?set=studio: restore pedalboard-dev.target if coming from gig, reconnect mod-host.
+/// POST ?set=studio: restore pedalboard-dev.target if coming from gig, back to patch 0.
 /// POST ?set=gig:    isolate to pedalboard-gig.target (minimal runtime, audio only).
 pub async fn handle_mode(
     method: Method,
@@ -169,31 +168,26 @@ pub async fn handle_mode(
                 }
                 tokio::time::sleep(Duration::from_millis(1000)).await;
             }
-            // Reconnect bridge to mod-host.
-            let addr = bridge.modhost_addr.clone();
-            match ModHostClient::connect(&addr).await {
-                Ok(client) => {
-                    bridge.modhost = client;
-                    bridge.mode = Mode::Studio;
-                    // Restore audio patch 0.
-                    let BridgeState {
-                        ref mut modhost,
-                        ref mut audio_engine,
-                        ..
-                    } = *bridge;
-                    if let Some(engine) = audio_engine.as_mut()
-                        && let Err(e) = engine.switch_snapshot_by_index(modhost, 0).await
-                    {
-                        tracing::warn!("Failed to restore audio patch: {e}");
-                    }
-                    info!("Mode: studio");
-                    (StatusCode::OK, "studio\n".to_string())
-                }
-                Err(e) => (
+            bridge.mode = Mode::Studio;
+            info!("Mode: studio");
+            if !bridge.modhost.is_connected() {
+                return (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    format!("mod-host reconnect failed: {e}\n"),
-                ),
+                    "mod-host not connected, retrying in the background\n".to_string(),
+                );
             }
+            // Restore audio patch 0.
+            let BridgeState {
+                ref mut modhost,
+                ref mut audio_engine,
+                ..
+            } = *bridge;
+            if let Some(engine) = audio_engine.as_mut()
+                && let Err(e) = engine.switch_snapshot_by_index(modhost, 0).await
+            {
+                tracing::warn!("Failed to restore audio patch: {e}");
+            }
+            (StatusCode::OK, "studio\n".to_string())
         }
         "gig" => {
             // Isolate to gig target (stops SSH, WiFi, avahi, cron, journald, getty, MOD UI).

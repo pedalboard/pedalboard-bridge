@@ -72,21 +72,7 @@ async fn main() {
         jack.auto_connect(pattern.clone());
     }
 
-    // 2. Connect to mod-host (optional, for audio switching).
-    let mut modhost_connected = false;
-    let modhost = match ModHostClient::connect(&args.modhost).await {
-        Ok(client) => {
-            info!("mod-host connected: {}", args.modhost);
-            modhost_connected = true;
-            client
-        }
-        Err(e) => {
-            warn!("mod-host: {e} (audio disabled, will retry)");
-            ModHostClient::disconnected()
-        }
-    };
-
-    // 3. Load audio config.
+    // 2. Load audio config.
     let audio_engine = if let Some(ref audio_path) = args.audio {
         match AudioConfig::load(audio_path) {
             Ok(config) => {
@@ -105,36 +91,17 @@ async fn main() {
         None
     };
 
-    // 4. Shared bridge state.
+    // 3. Shared bridge state.
     let bridge_state = Arc::new(Mutex::new(BridgeState {
-        modhost,
+        modhost: ModHostClient::disconnected(),
         audio_engine,
         mode: mode::Mode::Studio,
-        modhost_addr: args.modhost.clone(),
         midi_tx: None,
         sysex_tx: None,
         jack: Some(jack.clone()),
     }));
 
-    // 5. Switch to patch 0 on startup (non-blocking).
-    if modhost_connected {
-        let bridge_for_init = bridge_state.clone();
-        tokio::spawn(async move {
-            let mut state = bridge_for_init.lock().await;
-            let BridgeState {
-                ref mut modhost,
-                ref mut audio_engine,
-                ..
-            } = *state;
-            if let Some(engine) = audio_engine
-                && let Err(e) = engine.switch_snapshot_by_index(modhost, 0).await
-            {
-                tracing::warn!("Initial patch switch failed: {e}");
-            }
-        });
-    }
-
-    // 6. WebSocket channels.
+    // 4. WebSocket channels.
     let (monitor_tx, _) = broadcast::channel::<Vec<u8>>(256);
     let (sysex_tx, _) = broadcast::channel::<Vec<u8>>(64);
     let (midi_out_tx, mut midi_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -160,7 +127,7 @@ async fn main() {
         }
     });
 
-    // 7. MIDI processing task.
+    // 5. MIDI processing task.
     let bridge_for_midi = bridge_state.clone();
     let monitor_tx_midi = monitor_tx.clone();
     let sysex_tx_midi = sysex_tx.clone();
@@ -217,12 +184,6 @@ async fn main() {
                                                 1000,
                                             ))
                                             .await;
-                                            let addr = state.modhost_addr.clone();
-                                            if let Ok(client) =
-                                                crate::modhost::ModHostClient::connect(&addr).await
-                                            {
-                                                state.modhost = client;
-                                            }
                                             state.mode = mode::Mode::Studio;
                                             info!("Mode: studio (triggered by controller SysEx)");
                                         }
@@ -303,32 +264,13 @@ async fn main() {
         }
     });
 
-    // 8. mod-host reconnect loop (background).
-    let bridge_for_reconnect = bridge_state.clone();
-    let modhost_addr = args.modhost.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            let mut state = bridge_for_reconnect.lock().await;
-            if state.modhost.is_connected() {
-                continue;
-            }
-            if let Ok(client) = ModHostClient::connect(&modhost_addr).await {
-                info!("mod-host reconnected");
-                state.modhost = client;
-                let BridgeState {
-                    ref mut modhost,
-                    ref mut audio_engine,
-                    ..
-                } = *state;
-                if let Some(engine) = audio_engine.as_mut() {
-                    let _ = engine.switch_snapshot_by_index(modhost, 0).await;
-                }
-            }
-        }
-    });
+    // 6. mod-host connection (background).
+    tokio::spawn(supervise_modhost(
+        bridge_state.clone(),
+        args.modhost.clone(),
+    ));
 
-    // 9. Build HTTP router and start listening.
+    // 7. Build HTTP router and start listening.
     let app = Router::new()
         .route("/", get(handle_status))
         .route(
@@ -363,6 +305,55 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
+/// Keep the mod-host connection alive and load the rig on every new connection.
+async fn supervise_modhost(bridge: Arc<Mutex<BridgeState>>, addr: String) {
+    let mut failed = false;
+    loop {
+        let connected = {
+            let mut state = bridge.lock().await;
+            // Notices a restarted mod-host: a failed command drops the connection.
+            state.modhost.is_connected() && {
+                let _ = state.modhost.cpu_load().await;
+                state.modhost.is_connected()
+            }
+        };
+        if connected {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            continue;
+        }
+
+        // May wait for another client to leave, so the state must not be locked.
+        match ModHostClient::connect(&addr).await {
+            Ok(client) => {
+                info!("mod-host connected: {addr}");
+                failed = false;
+                let mut state = bridge.lock().await;
+                state.modhost = client;
+                let BridgeState {
+                    ref mut modhost,
+                    ref mut audio_engine,
+                    ..
+                } = *state;
+                if let Some(engine) = audio_engine {
+                    engine.reset();
+                    if let Err(e) = engine.switch_snapshot_by_index(modhost, 0).await {
+                        error!("Audio: loading failed: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                if !failed {
+                    warn!("mod-host: {e} (no audio, will retry)");
+                }
+                failed = true;
+                // Retry quickly: at boot MOD UI would otherwise get the
+                // connection first, and mod-host serves only one client.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
 async fn handle_status(
     State(state): State<Arc<Mutex<BridgeState>>>,
 ) -> axum::Json<serde_json::Value> {
@@ -378,7 +369,8 @@ async fn handle_status(
         serde_json::json!({
             "active_snapshot": engine.active_snapshot_name(),
             "snapshots": engine.config.snapshots.len(),
-            "plugins": engine.config.plugins.len(),
+            "plugins": engine.loaded_plugins(),
+            "plugins_configured": engine.config.plugins.len(),
         })
     });
 
