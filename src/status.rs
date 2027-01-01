@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::process::Command;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
+use tracing::info;
 
 use crate::mode::{BridgeState, Mode};
 
@@ -12,6 +15,8 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const CHECK_INTERVAL: Duration = Duration::from_millis(200);
 /// How long loading the rig may take. Also the limit for a hanging mod-host command.
 const RIG_TIMEOUT: Duration = Duration::from_secs(15);
+/// Time for the last message to reach the controller.
+const SEND_TIME: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
@@ -22,6 +27,9 @@ pub enum Health {
     SafeToPowerOff = 2,
     /// The rig isn't loaded.
     Problem = 3,
+    /// The CM5 is shutting down and stays off.
+    ShuttingDown = 4,
+    Restarting = 5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,12 +45,14 @@ impl Status {
     }
 }
 
-/// Send the status regularly and on every change.
+/// Send the status regularly and on every change. When systemd stops the bridge because
+/// the CM5 shuts down or restarts, announce that and exit.
 pub async fn run(bridge: Arc<Mutex<BridgeState>>) {
     let (jack, switching) = {
         let state = bridge.lock().await;
         (state.jack.clone(), state.switching.clone())
     };
+    let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM handler");
     let mut mode = Mode::at_start();
     let mut rig_ready = false;
     let mut checked = Instant::now();
@@ -80,8 +90,42 @@ pub async fn run(bridge: Arc<Mutex<BridgeState>>) {
             jack.send(&status.to_sysex());
             sent = Some((status, Instant::now()));
         }
-        tokio::time::sleep(CHECK_INTERVAL).await;
+        tokio::select! {
+            _ = tokio::time::sleep(CHECK_INTERVAL) => {}
+            _ = terminate.recv() => break,
+        }
     }
+
+    if let Some(health) = reason_to_stop().await {
+        info!("Telling the controller: {health:?}");
+        jack.send(&Status { mode, health }.to_sysex());
+        tokio::time::sleep(SEND_TIME).await;
+    }
+    std::process::exit(0);
+}
+
+/// Why the bridge is stopped. None if only the bridge stops.
+async fn reason_to_stop() -> Option<Health> {
+    let list = Command::new("systemctl")
+        .args(["list-jobs", "--plain", "--no-legend"])
+        .output();
+    let jobs = tokio::time::timeout(Duration::from_secs(1), list)
+        .await
+        .ok()?
+        .ok()?;
+    parse_jobs(&String::from_utf8_lossy(&jobs.stdout))
+}
+
+/// Find a shutdown or restart in the output of `systemctl list-jobs`.
+fn parse_jobs(jobs: &str) -> Option<Health> {
+    jobs.lines().find_map(|job| {
+        let fields: Vec<_> = job.split_whitespace().collect();
+        match fields[..] {
+            [_, "poweroff.target" | "halt.target", "start", ..] => Some(Health::ShuttingDown),
+            [_, "reboot.target", "start", ..] => Some(Health::Restarting),
+            _ => None,
+        }
+    })
 }
 
 fn health(mode: Mode, rig_ready: bool, not_ready_for: Duration, disk_readonly: bool) -> Health {
@@ -123,6 +167,28 @@ mod tests {
             health: Health::SafeToPowerOff,
         };
         assert_eq!(status.to_sysex(), [0xF0, 0x7D, 0x02, 1, 2, 0xF7]);
+    }
+
+    #[test]
+    fn announces_shutdown_and_restart() {
+        let jobs = |target: &str| {
+            format!(
+                "1201 pedalboard-bridge.service stop running\n\
+                 1150 {target} start waiting\n\
+                 1188 umount.target start waiting\n"
+            )
+        };
+        assert_eq!(
+            parse_jobs(&jobs("poweroff.target")),
+            Some(Health::ShuttingDown)
+        );
+        assert_eq!(parse_jobs(&jobs("reboot.target")), Some(Health::Restarting));
+        assert_eq!(parse_jobs(&jobs("pedalboard-gig.target")), None);
+        assert_eq!(
+            parse_jobs("77 pedalboard-bridge.service restart running\n"),
+            None
+        );
+        assert_eq!(parse_jobs("No jobs running.\n"), None);
     }
 
     #[test]
