@@ -113,7 +113,8 @@ pub async fn handle_deploy(State(state): State<Arc<Mutex<BridgeState>>>, body: S
         let preset_count = presets.len();
 
         let bridge = state.lock().await;
-        if let (Some(jack), Some(sysex_tx)) = (&bridge.midi_tx, &bridge.sysex_tx) {
+        let jack = &bridge.jack;
+        if let (true, Some(sysex_tx)) = (jack.is_available(), &bridge.sysex_tx) {
             let mut sysex_rx = sysex_tx.subscribe();
 
             // Upload global config.
