@@ -9,7 +9,8 @@ Written in Rust. Replaces the previous Go implementation.
 - **WebSocket endpoints**: MIDI passthrough (`/raw`), monitoring (`/monitor`), firmware flashing (`/flash`)
 - **JACK MIDI**: auto-connect with alias-based device discovery (polls every 1s)
 - **Audio engine**: mod-host integration with preset↔patch switching via MIDI Program Change
-- **Mode switching**: `/mode` endpoint toggles between live (bridge controls mod-host) and design (MOD UI controls mod-host)
+- **Mode switching**: `/mode` endpoint switches between gig (audio only) and studio (all services)
+- **Sharing mod-host with MOD UI**: mod-host serves only one client. While `pedalboard-modui` is running (studio mode), MOD UI controls it, and the bridge loads snapshots through MOD UI, by name. Otherwise the bridge controls it ([ADR 007](https://github.com/pedalboard/.github/blob/main/docs/adr/007-one-owner-for-mod-host.md))
 - **Firmware flash**: POST `/flash` accepts UF2 upload, writes to RP2040 bootloader drive
 
 ## Usage

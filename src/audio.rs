@@ -180,6 +180,8 @@ impl AudioEngine {
 
         // Remove any existing plugins.
         modhost.remove_all().await?;
+        // MOD UI turns processing off while it loads a pedalboard.
+        modhost.send("feature_enable processing 1").await?;
         sleep(Duration::from_millis(100)).await;
 
         // Add all plugins.

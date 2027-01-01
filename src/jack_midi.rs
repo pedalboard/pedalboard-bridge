@@ -21,7 +21,7 @@ pub struct JackMidi {
     async_client: jack::AsyncClient<PortNotifier, JackProcess>,
     out_tx: mpsc::UnboundedSender<MidiMessage>,
     client_name: String,
-    /// Fires when JACK ports are registered/unregistered.
+    /// Fires when JACK ports are registered, unregistered, connected or disconnected.
     port_change: Arc<Notify>,
     /// Current MIDI connection state (shared with status endpoint).
     connection_info: Arc<std::sync::Mutex<MidiConnectionInfo>>,
@@ -34,6 +34,10 @@ pub struct PortNotifier {
 
 impl jack::NotificationHandler for PortNotifier {
     fn port_registration(&mut self, _: &Client, _port_id: PortId, _is_registered: bool) {
+        self.port_change.notify_one();
+    }
+
+    fn ports_connected(&mut self, _: &Client, _a: PortId, _b: PortId, _are_connected: bool) {
         self.port_change.notify_one();
     }
 }
@@ -174,12 +178,12 @@ impl JackMidi {
         (capture_port, playback_port)
     }
 
-    /// Check if a port still exists.
-    fn port_exists(&self, port_name: &str) -> bool {
+    /// Whether our own port is connected to another port.
+    fn is_connected(&self, own_port: &str, other: &str) -> bool {
         self.async_client
             .as_client()
-            .port_by_name(port_name)
-            .is_some()
+            .port_by_name(own_port)
+            .is_some_and(|port| port.is_connected_to(other).unwrap_or(false))
     }
 
     /// Connect two ports by name.
@@ -192,16 +196,17 @@ impl JackMidi {
 
     /// Start event-driven auto-connect.
     ///
-    /// Uses JACK's port registration callback for instant detection when the
-    /// device appears/disappears. Falls back to a 10s poll as safety net.
+    /// Uses JACK's callbacks for instant detection when the device appears or
+    /// disappears, or when another client removes the connection: mod-host
+    /// disconnects all MIDI devices when MOD UI starts. Falls back to a 10s poll
+    /// as safety net.
     pub fn auto_connect(self: &Arc<Self>, pattern: String) {
         let jack = Arc::clone(self);
         tokio::spawn(async move {
             let in_target = format!("{}:midi_in", jack.client_name);
             let out_source = format!("{}:midi_out", jack.client_name);
 
-            let mut connected_in = String::new();
-            let mut connected_out = String::new();
+            let mut connected = MidiConnectionInfo::default();
 
             // Do an initial check immediately.
             jack.port_change.notify_one();
@@ -218,52 +223,36 @@ impl JackMidi {
 
                 let (capture, playback) = jack.find_ports_by_alias(&pattern);
 
-                // Connect input (device capture → bridge midi_in).
-                if !capture.is_empty()
-                    && capture != connected_in
-                    && jack.connect(&capture, &in_target)
-                {
-                    info!("MIDI auto-connected: {} → {}", capture, in_target);
-                    connected_in = capture.clone();
+                // Ask JACK instead of remembering: others can remove connections.
+                let mut now = MidiConnectionInfo::default();
+                if !capture.is_empty() {
+                    if jack.is_connected(&in_target, &capture) {
+                        now.input_port = Some(capture);
+                    } else if jack.connect(&capture, &in_target) {
+                        info!("MIDI auto-connected: {} → {}", capture, in_target);
+                        now.input_port = Some(capture);
+                    }
+                }
+                if !playback.is_empty() {
+                    if jack.is_connected(&out_source, &playback) {
+                        now.output_port = Some(playback);
+                    } else if jack.connect(&out_source, &playback) {
+                        info!("MIDI auto-connected: {} → {}", out_source, playback);
+                        now.output_port = Some(playback);
+                    }
                 }
 
-                // Connect output (bridge midi_out → device playback).
-                if !playback.is_empty()
-                    && playback != connected_out
-                    && jack.connect(&out_source, &playback)
-                {
-                    info!("MIDI auto-connected: {} → {}", out_source, playback);
-                    connected_out = playback.clone();
+                if connected.input_port.is_some() && now.input_port.is_none() {
+                    info!("MIDI input disconnected (waiting for reconnect...)");
                 }
-
-                // Check if connected ports disappeared.
-                if !connected_in.is_empty() && !jack.port_exists(&connected_in) {
-                    info!(
-                        "MIDI input disconnected: {} (waiting for reconnect...)",
-                        connected_in
-                    );
-                    connected_in.clear();
-                }
-                if !connected_out.is_empty() && !jack.port_exists(&connected_out) {
-                    info!(
-                        "MIDI output disconnected: {} (waiting for reconnect...)",
-                        connected_out
-                    );
-                    connected_out.clear();
+                if connected.output_port.is_some() && now.output_port.is_none() {
+                    info!("MIDI output disconnected (waiting for reconnect...)");
                 }
 
                 // Update shared connection state.
+                connected = now;
                 if let Ok(mut info) = jack.connection_info.lock() {
-                    info.input_port = if connected_in.is_empty() {
-                        None
-                    } else {
-                        Some(connected_in.clone())
-                    };
-                    info.output_port = if connected_out.is_empty() {
-                        None
-                    } else {
-                        Some(connected_out.clone())
-                    };
+                    *info = connected.clone();
                 }
             }
         });
