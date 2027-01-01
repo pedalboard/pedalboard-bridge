@@ -19,6 +19,16 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_string());
 
     println!("cargo:rustc-env=GIT_HASH={git_hash}");
-    println!("cargo:rerun-if-changed=.git/HEAD");
+    // The log of HEAD changes with every commit, checkout and pull. The other
+    // paths are needed for "+dev".
+    for path in [
+        ".git/logs/HEAD",
+        "build.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+        "src",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
     println!("cargo:rerun-if-env-changed=GIT_HASH");
 }
