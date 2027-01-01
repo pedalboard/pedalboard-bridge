@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,6 +8,7 @@ use axum::{
     response::IntoResponse,
 };
 use serde::Deserialize;
+use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
@@ -44,12 +44,6 @@ impl Mode {
             .unwrap_or_default()
     }
 
-    /// The message that tells the controller this mode. The controller sends the same
-    /// messages to request a mode.
-    fn to_sysex(self) -> [u8; 5] {
-        [0xF0, 0x7D, 0x01, (self == Mode::Gig) as u8, 0xF7]
-    }
-
     fn from_target(target: &Path) -> Self {
         if target
             .file_name()
@@ -67,6 +61,8 @@ pub struct BridgeState {
     pub modhost: ModHostClient,
     pub audio_engine: Option<AudioEngine>,
     pub mode: Mode,
+    /// The new mode while it is changing. Can be read while the state is locked.
+    pub switching: Arc<std::sync::Mutex<Option<Mode>>>,
     /// MOD UI controls mod-host, so the bridge must not connect to it.
     pub modui_owns_modhost: bool,
     /// Index of the snapshot selected last, loaded when the bridge takes over mod-host.
@@ -78,16 +74,31 @@ pub struct BridgeState {
 }
 
 impl BridgeState {
-    /// Set the mode and tell the controller.
-    pub fn set_mode(&mut self, mode: Mode) {
-        self.mode = mode;
-        self.announce_mode();
+    /// Whether the rig is loaded. In studio mode, MOD UI loads it itself. In gig mode,
+    /// `modui_owns_modhost` can still be set for a moment after MOD UI has stopped.
+    pub fn rig_ready(&self) -> bool {
+        (self.mode == Mode::Studio && self.modui_owns_modhost)
+            || self.audio_engine.as_ref().is_none_or(|engine| {
+                self.modhost.is_connected() && engine.active_snapshot_name().is_some()
+            })
     }
 
-    /// Tell the controller the mode. It shows the requested mode before the switch, so
-    /// this also corrects it after a failure.
-    pub fn announce_mode(&self) {
-        self.jack.announce(&self.mode.to_sysex());
+    /// Switch the system to this mode. Takes a few seconds.
+    pub async fn switch_mode(&mut self, mode: Mode) -> Result<(), String> {
+        if self.mode == mode {
+            return Ok(());
+        }
+        *self.switching.lock().unwrap() = Some(mode);
+        let result = isolate(mode).await;
+        if result.is_ok() {
+            self.mode = mode;
+        }
+        *self.switching.lock().unwrap() = None;
+        match &result {
+            Ok(()) => info!("Mode: {}", mode.as_str()),
+            Err(e) => error!("Switching to {} mode failed: {e}", mode.as_str()),
+        }
+        result
     }
 
     /// Switch to the snapshot at this position in the audio config.
@@ -116,6 +127,33 @@ impl BridgeState {
     }
 }
 
+/// Stop or start services with the systemd target of this mode.
+async fn isolate(mode: Mode) -> Result<(), String> {
+    let target = match mode {
+        Mode::Gig => "pedalboard-gig.target",
+        Mode::Studio => {
+            // Leftovers of switching to gig mode that block SSH logins.
+            let _ = Command::new("sudo")
+                .args(["rm", "-f", "/etc/nologin", "/run/nologin"])
+                .status()
+                .await;
+            "pedalboard-dev.target"
+        }
+    };
+    let status = Command::new("sudo")
+        .args(["systemctl", "isolate", target])
+        .status()
+        .await
+        .map_err(|e| format!("failed to execute systemctl: {e}"))?;
+    if !status.success() {
+        return Err(format!("systemctl isolate failed with {status}"));
+    }
+    if mode == Mode::Studio {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct ModeQuery {
     #[serde(default)]
@@ -135,6 +173,37 @@ pub fn parse_gig_sysex(data: &[u8]) -> Option<Mode> {
     }
 }
 
+/// Handler for /mode endpoint.
+/// GET:             returns current mode ("studio" or "gig").
+/// POST ?set=studio: restore pedalboard-dev.target if coming from gig.
+/// POST ?set=gig:    isolate to pedalboard-gig.target (minimal runtime, audio only).
+pub async fn handle_mode(
+    method: Method,
+    Query(query): Query<ModeQuery>,
+    State(state): State<Arc<Mutex<BridgeState>>>,
+) -> impl IntoResponse {
+    let mut bridge = state.lock().await;
+
+    if method == Method::GET {
+        return (StatusCode::OK, format!("{}\n", bridge.mode.as_str()));
+    }
+
+    let mode = match query.set.as_deref() {
+        Some("studio") => Mode::Studio,
+        Some("gig") => Mode::Gig,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "use ?set=studio or ?set=gig\n".to_string(),
+            );
+        }
+    };
+    match bridge.switch_mode(mode).await {
+        Ok(()) => (StatusCode::OK, format!("{}\n", mode.as_str())),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,13 +217,6 @@ mod tests {
             Mode::Studio
         );
         assert_eq!(mode("/lib/systemd/system/graphical.target"), Mode::Studio);
-    }
-
-    #[test]
-    fn mode_message_round_trip() {
-        for mode in [Mode::Studio, Mode::Gig] {
-            assert_eq!(parse_gig_sysex(&mode.to_sysex()), Some(mode));
-        }
     }
 
     #[test]
@@ -198,92 +260,5 @@ mod tests {
     #[test]
     fn wrong_command_byte_returns_none() {
         assert_eq!(parse_gig_sysex(&[0xF0, 0x7D, 0x01, 0x02, 0xF7]), None);
-    }
-}
-/// Handler for /mode endpoint.
-/// GET:             returns current mode ("studio" or "gig").
-/// POST ?set=studio: restore pedalboard-dev.target if coming from gig.
-/// POST ?set=gig:    isolate to pedalboard-gig.target (minimal runtime, audio only).
-pub async fn handle_mode(
-    method: Method,
-    Query(query): Query<ModeQuery>,
-    State(state): State<Arc<Mutex<BridgeState>>>,
-) -> impl IntoResponse {
-    let mut bridge = state.lock().await;
-
-    if method == Method::GET {
-        return (StatusCode::OK, format!("{}\n", bridge.mode.as_str()));
-    }
-
-    let requested = match &query.set {
-        Some(m) => m.clone(),
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "use ?set=studio or ?set=gig\n".to_string(),
-            );
-        }
-    };
-
-    match requested.as_str() {
-        "studio" => {
-            if bridge.mode == Mode::Gig {
-                // Always remove nologin first — regardless of whether isolate succeeds.
-                // systemctl isolate writes /etc/nologin (owned by root) during the
-                // transition and does not remove it on failure.
-                let _ = Command::new("sudo")
-                    .args(["rm", "-f", "/etc/nologin", "/run/nologin"])
-                    .status();
-
-                // Restore dev target (re-enables SSH, WiFi, avahi, MOD UI, etc.).
-                let result = Command::new("sudo")
-                    .args(["systemctl", "isolate", "pedalboard-dev.target"])
-                    .status();
-                match result {
-                    Ok(s) if s.success() => {}
-                    Ok(s) => {
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("systemctl isolate failed with exit code: {}\n", s),
-                        );
-                    }
-                    Err(e) => {
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("failed to execute systemctl: {e}\n"),
-                        );
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(1000)).await;
-            }
-            bridge.set_mode(Mode::Studio);
-            info!("Mode: studio");
-            (StatusCode::OK, "studio\n".to_string())
-        }
-        "gig" => {
-            // Isolate to gig target (stops SSH, WiFi, avahi, cron, journald, getty, MOD UI).
-            let result = Command::new("sudo")
-                .args(["systemctl", "isolate", "pedalboard-gig.target"])
-                .status();
-            match result {
-                Ok(status) if status.success() => {
-                    bridge.set_mode(Mode::Gig);
-                    info!("Mode: gig (minimal runtime, non-audio services stopped)");
-                    (StatusCode::OK, "gig\n".to_string())
-                }
-                Ok(status) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("systemctl isolate failed with exit code: {}\n", status),
-                ),
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to execute systemctl: {e}\n"),
-                ),
-            }
-        }
-        _ => (
-            StatusCode::BAD_REQUEST,
-            "use ?set=studio or ?set=gig\n".to_string(),
-        ),
     }
 }

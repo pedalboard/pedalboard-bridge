@@ -7,6 +7,7 @@ mod jack_midi;
 mod mode;
 mod modhost;
 mod modui;
+mod status;
 mod websocket;
 
 use std::path::PathBuf;
@@ -96,6 +97,7 @@ async fn main() {
         modhost: ModHostClient::disconnected(),
         audio_engine,
         mode,
+        switching: Default::default(),
         modui_owns_modhost: false,
         selected_snapshot: 0,
         sysex_tx: None,
@@ -117,7 +119,6 @@ async fn main() {
     {
         let mut state = bridge_state.lock().await;
         state.sysex_tx = Some(sysex_tx.clone());
-        state.announce_mode();
     }
 
     // Forward MIDI output channel to JACK.
@@ -153,58 +154,7 @@ async fn main() {
                     if let Some(target_mode) = mode::parse_gig_sysex(&sysex_buf) {
                         let bridge = bridge_for_midi.clone();
                         tokio::spawn(async move {
-                            let mut state = bridge.lock().await;
-                            if state.mode == target_mode {
-                                return;
-                            }
-                            match target_mode {
-                                mode::Mode::Gig => {
-                                    let result = std::process::Command::new("sudo")
-                                        .args(["systemctl", "isolate", "pedalboard-gig.target"])
-                                        .status();
-                                    match result {
-                                        Ok(s) if s.success() => {
-                                            state.set_mode(mode::Mode::Gig);
-                                            info!("Mode: gig (triggered by controller SysEx)");
-                                        }
-                                        Ok(s) => {
-                                            warn!("systemctl isolate gig failed: {}", s);
-                                            state.announce_mode();
-                                        }
-                                        Err(e) => {
-                                            warn!("systemctl isolate gig error: {e}");
-                                            state.announce_mode();
-                                        }
-                                    }
-                                }
-                                mode::Mode::Studio => {
-                                    // Remove nologin first — before isolate, unconditionally.
-                                    let _ = std::process::Command::new("sudo")
-                                        .args(["rm", "-f", "/etc/nologin", "/run/nologin"])
-                                        .status();
-                                    let result = std::process::Command::new("sudo")
-                                        .args(["systemctl", "isolate", "pedalboard-dev.target"])
-                                        .status();
-                                    match result {
-                                        Ok(s) if s.success() => {
-                                            tokio::time::sleep(std::time::Duration::from_millis(
-                                                1000,
-                                            ))
-                                            .await;
-                                            state.set_mode(mode::Mode::Studio);
-                                            info!("Mode: studio (triggered by controller SysEx)");
-                                        }
-                                        Ok(s) => {
-                                            warn!("systemctl isolate dev failed: {}", s);
-                                            state.announce_mode();
-                                        }
-                                        Err(e) => {
-                                            warn!("systemctl isolate dev error: {e}");
-                                            state.announce_mode();
-                                        }
-                                    }
-                                }
-                            }
+                            let _ = bridge.lock().await.switch_mode(target_mode).await;
                         });
                     } else {
                         let _ = sysex_tx_midi.send(sysex_buf.clone());
@@ -269,7 +219,10 @@ async fn main() {
         args.modhost.clone(),
     ));
 
-    // 7. Build HTTP router and start listening.
+    // 7. Status for the controller.
+    tokio::spawn(status::run(bridge_state.clone()));
+
+    // 8. Build HTTP router and start listening.
     let app = Router::new()
         .route("/", get(handle_status))
         .route(
