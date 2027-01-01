@@ -90,10 +90,12 @@ async fn main() {
     };
 
     // 3. Shared bridge state.
+    let mode = mode::Mode::at_start();
+    info!("Mode at start: {}", mode.as_str());
     let bridge_state = Arc::new(Mutex::new(BridgeState {
         modhost: ModHostClient::disconnected(),
         audio_engine,
-        mode: mode::Mode::Studio,
+        mode,
         modui_owns_modhost: false,
         selected_snapshot: 0,
         sysex_tx: None,

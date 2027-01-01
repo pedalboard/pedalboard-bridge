@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +16,9 @@ use crate::audio::AudioEngine;
 use crate::modhost::ModHostClient;
 use crate::modui;
 
+/// Link to the systemd target that is started at boot.
+const DEFAULT_TARGET: &str = "/etc/systemd/system/default.target";
+
 /// Operating mode of the bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -30,6 +34,24 @@ impl Mode {
         match self {
             Mode::Studio => "studio",
             Mode::Gig => "gig",
+        }
+    }
+
+    /// The mode the system starts in. systemd's default target stores the mode used last.
+    pub fn at_start() -> Self {
+        std::fs::read_link(DEFAULT_TARGET)
+            .map(|target| Self::from_target(&target))
+            .unwrap_or_default()
+    }
+
+    fn from_target(target: &Path) -> Self {
+        if target
+            .file_name()
+            .is_some_and(|name| name == "pedalboard-gig.target")
+        {
+            Mode::Gig
+        } else {
+            Mode::Studio
         }
     }
 }
@@ -98,6 +120,17 @@ pub fn parse_gig_sysex(data: &[u8]) -> Option<Mode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_from_default_target() {
+        let mode = |target| Mode::from_target(Path::new(target));
+        assert_eq!(mode("/lib/systemd/system/pedalboard-gig.target"), Mode::Gig);
+        assert_eq!(
+            mode("/lib/systemd/system/pedalboard-dev.target"),
+            Mode::Studio
+        );
+        assert_eq!(mode("/lib/systemd/system/graphical.target"), Mode::Studio);
+    }
 
     #[test]
     fn enter_gig_sysex_parsed() {
