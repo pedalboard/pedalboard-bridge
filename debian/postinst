@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+# The service comes from the pedalboard-os package, so debhelper doesn't restart it.
+# try-restart: a bridge that was stopped stays stopped. Without a running systemd,
+# for example while building an image, there is nothing to restart.
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    systemctl try-restart pedalboard-bridge.service || true
+fi
+
+#DEBHELPER#
+
+exit 0
