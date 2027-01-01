@@ -44,6 +44,12 @@ impl Mode {
             .unwrap_or_default()
     }
 
+    /// The message that tells the controller this mode. The controller sends the same
+    /// messages to request a mode.
+    fn to_sysex(self) -> [u8; 5] {
+        [0xF0, 0x7D, 0x01, (self == Mode::Gig) as u8, 0xF7]
+    }
+
     fn from_target(target: &Path) -> Self {
         if target
             .file_name()
@@ -72,6 +78,18 @@ pub struct BridgeState {
 }
 
 impl BridgeState {
+    /// Set the mode and tell the controller.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.announce_mode();
+    }
+
+    /// Tell the controller the mode. It shows the requested mode before the switch, so
+    /// this also corrects it after a failure.
+    pub fn announce_mode(&self) {
+        self.jack.announce(&self.mode.to_sysex());
+    }
+
     /// Switch to the snapshot at this position in the audio config.
     pub async fn select_snapshot(&mut self, index: usize) {
         let Some(engine) = self.audio_engine.as_mut() else {
@@ -130,6 +148,13 @@ mod tests {
             Mode::Studio
         );
         assert_eq!(mode("/lib/systemd/system/graphical.target"), Mode::Studio);
+    }
+
+    #[test]
+    fn mode_message_round_trip() {
+        for mode in [Mode::Studio, Mode::Gig] {
+            assert_eq!(parse_gig_sysex(&mode.to_sysex()), Some(mode));
+        }
     }
 
     #[test]
@@ -231,7 +256,7 @@ pub async fn handle_mode(
                 }
                 tokio::time::sleep(Duration::from_millis(1000)).await;
             }
-            bridge.mode = Mode::Studio;
+            bridge.set_mode(Mode::Studio);
             info!("Mode: studio");
             (StatusCode::OK, "studio\n".to_string())
         }
@@ -242,7 +267,7 @@ pub async fn handle_mode(
                 .status();
             match result {
                 Ok(status) if status.success() => {
-                    bridge.mode = Mode::Gig;
+                    bridge.set_mode(Mode::Gig);
                     info!("Mode: gig (minimal runtime, non-audio services stopped)");
                     (StatusCode::OK, "gig\n".to_string())
                 }
