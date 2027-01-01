@@ -9,10 +9,11 @@ use axum::{
 };
 use serde::Deserialize;
 use tokio::sync::Mutex;
-use tracing::info;
+use tracing::{error, info, warn};
 
 use crate::audio::AudioEngine;
 use crate::modhost::ModHostClient;
+use crate::modui;
 
 /// Operating mode of the bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,12 +39,43 @@ pub struct BridgeState {
     pub modhost: ModHostClient,
     pub audio_engine: Option<AudioEngine>,
     pub mode: Mode,
+    /// MOD UI controls mod-host, so the bridge must not connect to it.
+    pub modui_owns_modhost: bool,
+    /// Index of the snapshot selected last, loaded when the bridge takes over mod-host.
+    pub selected_snapshot: usize,
     /// JACK MIDI sender for PE SysEx to firmware.
     pub midi_tx: Option<Arc<crate::jack_midi::JackMidi>>,
     /// SysEx broadcast receiver for firmware replies.
     pub sysex_tx: Option<tokio::sync::broadcast::Sender<Vec<u8>>>,
     /// JACK MIDI client reference (for connection status).
     pub jack: Option<Arc<crate::jack_midi::JackMidi>>,
+}
+
+impl BridgeState {
+    /// Switch to the snapshot at this position in the audio config.
+    pub async fn select_snapshot(&mut self, index: usize) {
+        let Some(engine) = self.audio_engine.as_mut() else {
+            return;
+        };
+        let Some(snapshot) = engine.config.snapshots.get(index) else {
+            return;
+        };
+        self.selected_snapshot = index;
+
+        if self.modui_owns_modhost {
+            let name = snapshot.name.clone();
+            match modui::load_snapshot(modui::ADDR, &name).await {
+                Ok(()) => info!("Audio: snapshot '{name}' active in MOD UI"),
+                Err(e) => warn!("Audio: snapshot '{name}' not loaded: {e}"),
+            }
+        } else if self.modhost.is_connected()
+            && let Err(e) = engine
+                .switch_snapshot_by_index(&mut self.modhost, index)
+                .await
+        {
+            error!("Audio: switching the snapshot failed: {e}");
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -114,7 +146,7 @@ mod tests {
 }
 /// Handler for /mode endpoint.
 /// GET:             returns current mode ("studio" or "gig").
-/// POST ?set=studio: restore pedalboard-dev.target if coming from gig, back to patch 0.
+/// POST ?set=studio: restore pedalboard-dev.target if coming from gig.
 /// POST ?set=gig:    isolate to pedalboard-gig.target (minimal runtime, audio only).
 pub async fn handle_mode(
     method: Method,
@@ -170,23 +202,6 @@ pub async fn handle_mode(
             }
             bridge.mode = Mode::Studio;
             info!("Mode: studio");
-            if !bridge.modhost.is_connected() {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "mod-host not connected, retrying in the background\n".to_string(),
-                );
-            }
-            // Restore audio patch 0.
-            let BridgeState {
-                ref mut modhost,
-                ref mut audio_engine,
-                ..
-            } = *bridge;
-            if let Some(engine) = audio_engine.as_mut()
-                && let Err(e) = engine.switch_snapshot_by_index(modhost, 0).await
-            {
-                tracing::warn!("Failed to restore audio patch: {e}");
-            }
             (StatusCode::OK, "studio\n".to_string())
         }
         "gig" => {

@@ -6,6 +6,7 @@ mod flash;
 mod jack_midi;
 mod mode;
 mod modhost;
+mod modui;
 mod websocket;
 
 use std::path::PathBuf;
@@ -18,7 +19,7 @@ use axum::{
 };
 use clap::Parser;
 use tokio::sync::{Mutex, broadcast, mpsc};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use audio::{AudioConfig, AudioEngine};
 use jack_midi::JackMidi;
@@ -96,6 +97,8 @@ async fn main() {
         modhost: ModHostClient::disconnected(),
         audio_engine,
         mode: mode::Mode::Studio,
+        modui_owns_modhost: false,
+        selected_snapshot: 0,
         midi_tx: None,
         sysex_tx: None,
         jack: Some(jack.clone()),
@@ -219,21 +222,7 @@ async fn main() {
                         let program = data[i + 1] as usize;
                         let bridge = bridge_for_midi.clone();
                         tokio::spawn(async move {
-                            let mut state = bridge.lock().await;
-                            if !state.modhost.is_connected() {
-                                return;
-                            }
-                            let BridgeState {
-                                ref mut modhost,
-                                ref mut audio_engine,
-                                ..
-                            } = *state;
-                            if let Some(engine) = audio_engine.as_mut()
-                                && let Err(e) =
-                                    engine.switch_snapshot_by_index(modhost, program).await
-                            {
-                                error!("Patch switch failed: {e}");
-                            }
+                            bridge.lock().await.select_snapshot(program).await;
                         });
                         i += 2;
                     } else if msg_type == 0xB0 && i + 2 < data.len() {
@@ -305,50 +294,66 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
-/// Keep the mod-host connection alive and load the rig on every new connection.
+/// Keep the mod-host connection alive and load the rig on every new connection,
+/// unless MOD UI controls mod-host.
 async fn supervise_modhost(bridge: Arc<Mutex<BridgeState>>, addr: String) {
     let mut failed = false;
     loop {
-        let connected = {
+        let modui_running = modui::service_running().await;
+        let idle = {
             let mut state = bridge.lock().await;
-            // Notices a restarted mod-host: a failed command drops the connection.
-            state.modhost.is_connected() && {
-                let _ = state.modhost.cpu_load().await;
-                state.modhost.is_connected()
+            if state.modui_owns_modhost != modui_running {
+                let owner = if modui_running {
+                    "MOD UI"
+                } else {
+                    "the bridge"
+                };
+                info!("mod-host is controlled by {owner}");
+                state.modui_owns_modhost = modui_running;
+            }
+            if modui_running {
+                // Closes the connection, so that mod-host serves MOD UI.
+                state.modhost = ModHostClient::disconnected();
+                if let Some(engine) = &mut state.audio_engine {
+                    engine.reset();
+                }
+                true
+            } else {
+                // Notices a restarted mod-host: a failed command drops the connection.
+                state.modhost.is_connected() && {
+                    let _ = state.modhost.cpu_load().await;
+                    state.modhost.is_connected()
+                }
             }
         };
-        if connected {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        if idle {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             continue;
         }
 
         // May wait for another client to leave, so the state must not be locked.
         match ModHostClient::connect(&addr).await {
             Ok(client) => {
-                info!("mod-host connected: {addr}");
                 failed = false;
+                // MOD UI may have been started while this was waiting.
+                if modui::service_running().await {
+                    continue;
+                }
+                info!("mod-host connected: {addr}");
                 let mut state = bridge.lock().await;
                 state.modhost = client;
-                let BridgeState {
-                    ref mut modhost,
-                    ref mut audio_engine,
-                    ..
-                } = *state;
-                if let Some(engine) = audio_engine {
+                if let Some(engine) = &mut state.audio_engine {
                     engine.reset();
-                    if let Err(e) = engine.switch_snapshot_by_index(modhost, 0).await {
-                        error!("Audio: loading failed: {e}");
-                    }
                 }
+                let index = state.selected_snapshot;
+                state.select_snapshot(index).await;
             }
             Err(e) => {
                 if !failed {
                     warn!("mod-host: {e} (no audio, will retry)");
                 }
                 failed = true;
-                // Retry quickly: at boot MOD UI would otherwise get the
-                // connection first, and mod-host serves only one client.
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         }
     }
@@ -384,6 +389,7 @@ async fn handle_status(
         },
         "modhost": {
             "connected": bridge.modhost.is_connected(),
+            "owner": if bridge.modui_owns_modhost { "modui" } else { "bridge" },
         },
         "audio": audio,
     }))

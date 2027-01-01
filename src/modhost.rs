@@ -69,7 +69,7 @@ impl ModHostClient {
         Ok(client)
     }
 
-    /// Create a disconnected client (for design mode).
+    /// Create a disconnected client (until connected, or while MOD UI controls mod-host).
     pub fn disconnected() -> Self {
         Self {
             stream: None,

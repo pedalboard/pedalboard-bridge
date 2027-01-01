@@ -86,6 +86,13 @@ pub async fn handle_deploy(State(state): State<Arc<Mutex<BridgeState>>>, body: S
                                 let _ = tx.send(format!("audio: rig load failed: {e}\n")).await;
                             }
                         }
+                    } else if bridge.modui_owns_modhost {
+                        let _ = tx
+                            .send(
+                                "audio: MOD UI controls mod-host, the rig is loaded in gig mode\n"
+                                    .to_string(),
+                            )
+                            .await;
                     } else {
                         let _ = tx
                             .send("audio: mod-host not connected (skipped)\n".to_string())
