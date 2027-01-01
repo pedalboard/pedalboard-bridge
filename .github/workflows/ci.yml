@@ -22,6 +22,8 @@ jobs:
 
   build-arm64:
     runs-on: ubuntu-24.04-arm
+    outputs:
+      deb: ${{ steps.package.outputs.deb }}
     container:
       image: debian:bookworm
       env:
@@ -54,11 +56,13 @@ jobs:
         run: cp target/release/pedalboard-bridge target/release/pedalboard-bridge-arm64
 
       - name: Build .deb
+        id: package
         run: |
           cp target/release/pedalboard-bridge pedalboard-bridge
           dpkg-buildpackage -us -uc -b
           mkdir -p dist
           mv ../pedalboard-bridge_*.deb dist/
+          echo "deb=$(basename dist/*.deb)" >> "$GITHUB_OUTPUT"
           cp target/release/pedalboard-bridge-arm64 dist/
 
       - uses: actions/upload-artifact@v4
@@ -86,3 +90,21 @@ jobs:
           files: |
             dist/pedalboard-bridge_*.deb
             dist/pedalboard-bridge-arm64
+
+  clean-latest:
+    # Each build has its own file name, so the previous .deb must be removed
+    needs: build-arm64
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove older packages from the rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEB: ${{ needs.build-arm64.outputs.deb }}
+        run: |
+          assets=$(gh release view latest --json assets -q '.assets[].name')
+          grep -qxF "$DEB" <<< "$assets"
+          grep '\.deb$' <<< "$assets" | grep -vxF "$DEB" | while read -r old; do
+            gh release delete-asset latest "$old" --yes
+          done
