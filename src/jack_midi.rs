@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use jack::{Client, ClientOptions, MidiIn, MidiOut, Port, PortFlags, PortId, ProcessScope};
 use tokio::sync::{Notify, mpsc};
@@ -9,6 +11,9 @@ pub type MidiMessage = Vec<u8>;
 
 const MIDI_TYPE: &str = "8 bit raw midi";
 
+/// Pause between attempts to reach the JACK server.
+const RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
 /// MIDI port connection state (queryable from status endpoint).
 #[derive(Debug, Clone, Default)]
 pub struct MidiConnectionInfo {
@@ -16,23 +21,37 @@ pub struct MidiConnectionInfo {
     pub output_port: Option<String>,
 }
 
-/// JACK MIDI client with event-driven auto-connect.
+/// MIDI through JACK. Waits for the JACK server and reconnects when it restarts.
+#[derive(Default)]
 pub struct JackMidi {
+    /// Queue for outgoing messages, `None` while there is no JACK server.
+    out_tx: Mutex<Option<mpsc::UnboundedSender<MidiMessage>>>,
+    /// Current MIDI connection state (for the status endpoint).
+    connection_info: Mutex<MidiConnectionInfo>,
+}
+
+/// An active client of a running JACK server.
+struct Connection {
     async_client: jack::AsyncClient<PortNotifier, JackProcess>,
-    out_tx: mpsc::UnboundedSender<MidiMessage>,
     client_name: String,
     /// Fires when JACK ports are registered, unregistered, connected or disconnected.
     port_change: Arc<Notify>,
-    /// Current MIDI connection state (shared with status endpoint).
-    connection_info: Arc<std::sync::Mutex<MidiConnectionInfo>>,
+    /// Set when the JACK server has stopped.
+    server_gone: Arc<AtomicBool>,
 }
 
 /// Notification handler — signals when ports change.
-pub struct PortNotifier {
+struct PortNotifier {
     port_change: Arc<Notify>,
+    server_gone: Arc<AtomicBool>,
 }
 
 impl jack::NotificationHandler for PortNotifier {
+    // Only async-signal-safe operations are allowed here.
+    unsafe fn shutdown(&mut self, _: jack::ClientStatus, _: &str) {
+        self.server_gone.store(true, Ordering::Relaxed);
+    }
+
     fn port_registration(&mut self, _: &Client, _port_id: PortId, _is_registered: bool) {
         self.port_change.notify_one();
     }
@@ -47,7 +66,7 @@ struct JackProcess {
     in_port: Port<MidiIn>,
     out_port: Port<MidiOut>,
     data_tx: mpsc::UnboundedSender<MidiMessage>,
-    out_rx: std::sync::Mutex<mpsc::UnboundedReceiver<MidiMessage>>,
+    out_rx: Mutex<mpsc::UnboundedReceiver<MidiMessage>>,
 }
 
 impl jack::ProcessHandler for JackProcess {
@@ -77,50 +96,54 @@ impl jack::ProcessHandler for JackProcess {
 }
 
 impl JackMidi {
-    /// Create and activate a JACK MIDI client.
-    /// Returns the client and a receiver for incoming MIDI messages.
-    pub fn new(
-        client_name: &str,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<MidiMessage>), jack::Error> {
-        let (client, _status) = Client::new(client_name, ClientOptions::default())?;
+    /// Stay connected to JACK and to the MIDI ports that match the pattern.
+    /// Incoming messages are sent to `data_tx`.
+    pub async fn run(
+        &self,
+        client_name: &'static str,
+        pattern: Option<String>,
+        data_tx: mpsc::UnboundedSender<MidiMessage>,
+    ) {
+        let mut waiting = false;
+        loop {
+            let data_tx = data_tx.clone();
+            let opened =
+                tokio::task::spawn_blocking(move || Connection::open(client_name, data_tx))
+                    .await
+                    .expect("opening the JACK client panicked");
 
-        let in_port = client.register_port("midi_in", MidiIn::default())?;
-        let out_port = client.register_port("midi_out", MidiOut::default())?;
+            let (connection, out_tx) = match opened {
+                Ok(opened) => opened,
+                Err(e) => {
+                    if !waiting {
+                        warn!("JACK is not available: {e} (no MIDI, will retry)");
+                    }
+                    waiting = true;
+                    tokio::time::sleep(RETRY_INTERVAL).await;
+                    continue;
+                }
+            };
+            waiting = false;
+            info!(
+                "JACK MIDI client '{}' active (ports: midi_in, midi_out)",
+                connection.client_name
+            );
 
-        let (data_tx, data_rx) = mpsc::unbounded_channel();
-        let (out_tx, out_rx) = mpsc::unbounded_channel();
+            *self.out_tx.lock().unwrap() = Some(out_tx);
+            connection
+                .keep_ports_connected(pattern.as_deref(), &self.connection_info)
+                .await;
+            *self.out_tx.lock().unwrap() = None;
+            *self.connection_info.lock().unwrap() = MidiConnectionInfo::default();
 
-        let port_change = Arc::new(Notify::new());
+            warn!("JACK has stopped");
+            let _ = tokio::task::spawn_blocking(move || drop(connection)).await;
+        }
+    }
 
-        let notifier = PortNotifier {
-            port_change: port_change.clone(),
-        };
-
-        let process = JackProcess {
-            in_port,
-            out_port,
-            data_tx,
-            out_rx: std::sync::Mutex::new(out_rx),
-        };
-
-        let async_client = client.activate_async(notifier, process)?;
-
-        let actual_name = async_client.as_client().name().to_string();
-        info!(
-            "JACK MIDI client '{}' active (ports: midi_in, midi_out)",
-            actual_name
-        );
-
-        Ok((
-            Self {
-                async_client,
-                out_tx,
-                client_name: actual_name,
-                port_change,
-                connection_info: Arc::new(std::sync::Mutex::new(MidiConnectionInfo::default())),
-            },
-            data_rx,
-        ))
+    /// Whether there is a JACK server.
+    pub fn is_available(&self) -> bool {
+        self.out_tx.lock().unwrap().is_some()
     }
 
     /// Query the current MIDI port connection state.
@@ -129,15 +152,54 @@ impl JackMidi {
     }
 
     /// Queue a MIDI message for output on the next process cycle.
+    /// Dropped while there is no JACK server.
     pub fn send(&self, data: &[u8]) {
-        if self.out_tx.send(data.to_vec()).is_err() {
-            warn!("JACK MIDI output channel closed");
+        if let Some(out_tx) = &*self.out_tx.lock().unwrap() {
+            let _ = out_tx.send(data.to_vec());
         }
     }
+}
 
-    /// Get the client name (as assigned by JACK).
-    pub fn name(&self) -> &str {
-        &self.client_name
+impl Connection {
+    /// Create and activate a JACK client. Also returns the queue for outgoing messages.
+    fn open(
+        client_name: &str,
+        data_tx: mpsc::UnboundedSender<MidiMessage>,
+    ) -> Result<(Self, mpsc::UnboundedSender<MidiMessage>), jack::Error> {
+        // JACK logs several errors for each attempt without a server.
+        jack::set_logger(jack::LoggerType::None);
+        let (client, _status) = Client::new(client_name, ClientOptions::default())?;
+        jack::set_logger(jack::LoggerType::default());
+
+        let in_port = client.register_port("midi_in", MidiIn::default())?;
+        let out_port = client.register_port("midi_out", MidiOut::default())?;
+
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let port_change = Arc::new(Notify::new());
+        let server_gone = Arc::new(AtomicBool::new(false));
+
+        let notifier = PortNotifier {
+            port_change: port_change.clone(),
+            server_gone: server_gone.clone(),
+        };
+        let process = JackProcess {
+            in_port,
+            out_port,
+            data_tx,
+            out_rx: Mutex::new(out_rx),
+        };
+        let async_client = client.activate_async(notifier, process)?;
+        let client_name = async_client.as_client().name().to_string();
+
+        Ok((
+            Self {
+                async_client,
+                client_name,
+                port_change,
+                server_gone,
+            },
+            out_tx,
+        ))
     }
 
     /// Find MIDI ports matching a pattern in their aliases.
@@ -194,49 +256,41 @@ impl JackMidi {
             .is_ok()
     }
 
-    /// Start event-driven auto-connect.
+    /// Connect our ports to the matching device until the JACK server stops.
     ///
     /// Uses JACK's callbacks for instant detection when the device appears or
     /// disappears, or when another client removes the connection: mod-host
     /// disconnects all MIDI devices when MOD UI starts. Falls back to a 10s poll
     /// as safety net.
-    pub fn auto_connect(self: &Arc<Self>, pattern: String) {
-        let jack = Arc::clone(self);
-        tokio::spawn(async move {
-            let in_target = format!("{}:midi_in", jack.client_name);
-            let out_source = format!("{}:midi_out", jack.client_name);
+    async fn keep_ports_connected(&self, pattern: Option<&str>, info: &Mutex<MidiConnectionInfo>) {
+        let in_target = format!("{}:midi_in", self.client_name);
+        let out_source = format!("{}:midi_out", self.client_name);
+        let mut connected = MidiConnectionInfo::default();
 
-            let mut connected = MidiConnectionInfo::default();
+        loop {
+            // Small delay to let JACK finish registering all ports for a device.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if self.server_gone.load(Ordering::Relaxed) {
+                return;
+            }
 
-            // Do an initial check immediately.
-            jack.port_change.notify_one();
-
-            loop {
-                // Wait for port change event OR timeout (safety net).
-                tokio::select! {
-                    _ = jack.port_change.notified() => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
-                }
-
-                // Small delay to let JACK finish registering all ports for a device.
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-                let (capture, playback) = jack.find_ports_by_alias(&pattern);
+            if let Some(pattern) = pattern {
+                let (capture, playback) = self.find_ports_by_alias(pattern);
 
                 // Ask JACK instead of remembering: others can remove connections.
                 let mut now = MidiConnectionInfo::default();
                 if !capture.is_empty() {
-                    if jack.is_connected(&in_target, &capture) {
+                    if self.is_connected(&in_target, &capture) {
                         now.input_port = Some(capture);
-                    } else if jack.connect(&capture, &in_target) {
+                    } else if self.connect(&capture, &in_target) {
                         info!("MIDI auto-connected: {} → {}", capture, in_target);
                         now.input_port = Some(capture);
                     }
                 }
                 if !playback.is_empty() {
-                    if jack.is_connected(&out_source, &playback) {
+                    if self.is_connected(&out_source, &playback) {
                         now.output_port = Some(playback);
-                    } else if jack.connect(&out_source, &playback) {
+                    } else if self.connect(&out_source, &playback) {
                         info!("MIDI auto-connected: {} → {}", out_source, playback);
                         now.output_port = Some(playback);
                     }
@@ -248,13 +302,25 @@ impl JackMidi {
                 if connected.output_port.is_some() && now.output_port.is_none() {
                     info!("MIDI output disconnected (waiting for reconnect...)");
                 }
-
-                // Update shared connection state.
                 connected = now;
-                if let Ok(mut info) = jack.connection_info.lock() {
-                    *info = connected.clone();
-                }
+                *info.lock().unwrap() = connected.clone();
             }
-        });
+
+            // Wait for a port change, the safety net, or the end of the server.
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    _ = self.port_change.notified() => {}
+                    _ = self.wait_server_gone() => {}
+                }
+            })
+            .await;
+        }
+    }
+
+    /// The shutdown callback may only set a flag, so this has to poll it.
+    async fn wait_server_gone(&self) {
+        while !self.server_gone.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 }

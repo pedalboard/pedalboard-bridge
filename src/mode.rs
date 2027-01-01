@@ -43,12 +43,10 @@ pub struct BridgeState {
     pub modui_owns_modhost: bool,
     /// Index of the snapshot selected last, loaded when the bridge takes over mod-host.
     pub selected_snapshot: usize,
-    /// JACK MIDI sender for PE SysEx to firmware.
-    pub midi_tx: Option<Arc<crate::jack_midi::JackMidi>>,
     /// SysEx broadcast receiver for firmware replies.
     pub sysex_tx: Option<tokio::sync::broadcast::Sender<Vec<u8>>>,
-    /// JACK MIDI client reference (for connection status).
-    pub jack: Option<Arc<crate::jack_midi::JackMidi>>,
+    /// MIDI to and from the controller.
+    pub jack: Arc<crate::jack_midi::JackMidi>,
 }
 
 impl BridgeState {

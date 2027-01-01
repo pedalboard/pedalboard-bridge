@@ -61,16 +61,13 @@ async fn main() {
         args.addr.clone()
     };
 
-    // 1. Start JACK MIDI client FIRST (blocking call, must happen before async work).
-    let (jack, mut midi_rx) = tokio::task::spawn_blocking(|| {
-        JackMidi::new("pedalboard-bridge").expect("Failed to create JACK MIDI client")
-    })
-    .await
-    .expect("JACK init task panicked");
-
-    let jack = Arc::new(jack);
-    if let Some(pattern) = &args.midi {
-        jack.auto_connect(pattern.clone());
+    // 1. JACK MIDI (background). JACK may start later than the bridge, or restart.
+    let jack = Arc::new(JackMidi::default());
+    let (midi_tx, mut midi_rx) = mpsc::unbounded_channel();
+    {
+        let jack = jack.clone();
+        let pattern = args.midi.clone();
+        tokio::spawn(async move { jack.run("pedalboard-bridge", pattern, midi_tx).await });
     }
 
     // 2. Load audio config.
@@ -99,9 +96,8 @@ async fn main() {
         mode: mode::Mode::Studio,
         modui_owns_modhost: false,
         selected_snapshot: 0,
-        midi_tx: None,
         sysex_tx: None,
-        jack: Some(jack.clone()),
+        jack: jack.clone(),
     }));
 
     // 4. WebSocket channels.
@@ -115,10 +111,9 @@ async fn main() {
         sysex_tx: sysex_tx.clone(),
     });
 
-    // Provide JACK MIDI sender and SysEx channel to bridge state (for /deploy).
+    // Provide the SysEx channel to bridge state (for /deploy).
     {
         let mut state = bridge_state.lock().await;
-        state.midi_tx = Some(jack.clone());
         state.sysex_tx = Some(sysex_tx.clone());
     }
 
@@ -364,11 +359,7 @@ async fn handle_status(
 ) -> axum::Json<serde_json::Value> {
     let bridge = state.lock().await;
 
-    let midi_info = bridge
-        .jack
-        .as_ref()
-        .map(|j| j.connection_info())
-        .unwrap_or_default();
+    let midi_info = bridge.jack.connection_info();
 
     let audio = bridge.audio_engine.as_ref().map(|engine| {
         serde_json::json!({
@@ -382,6 +373,7 @@ async fn handle_status(
     axum::Json(serde_json::json!({
         "version": format!("{}-{}", env!("CARGO_PKG_VERSION"), env!("GIT_HASH")),
         "mode": bridge.mode.as_str(),
+        "jack": { "connected": bridge.jack.is_available() },
         "midi": {
             "connected": midi_info.input_port.is_some() || midi_info.output_port.is_some(),
             "input": midi_info.input_port,
