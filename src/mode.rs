@@ -74,9 +74,10 @@ pub struct BridgeState {
 }
 
 impl BridgeState {
-    /// Whether the rig is loaded. MOD UI loads it itself.
+    /// Whether the rig is loaded. In studio mode, MOD UI loads it itself. In gig mode,
+    /// `modui_owns_modhost` can still be set for a moment after MOD UI has stopped.
     pub fn rig_ready(&self) -> bool {
-        self.modui_owns_modhost
+        (self.mode == Mode::Studio && self.modui_owns_modhost)
             || self.audio_engine.as_ref().is_none_or(|engine| {
                 self.modhost.is_connected() && engine.active_snapshot_name().is_some()
             })
