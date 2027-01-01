@@ -31,9 +31,7 @@ jobs:
         RUSTUP_HOME: /root/.rustup
         CARGO_HOME: /root/.cargo
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      # Before the checkout, which needs git to create a repository
       - name: Install dependencies
         run: |
           apt-get update -qq
@@ -41,6 +39,9 @@ jobs:
             curl ca-certificates build-essential pkg-config git \
             libjack-jackd2-dev libssl-dev debhelper dpkg-dev
           git config --global --add safe.directory "*"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install Rust
         run: |
           export HOME=/root RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
