@@ -90,10 +90,12 @@ async fn main() {
     };
 
     // 3. Shared bridge state.
+    let mode = mode::Mode::at_start();
+    info!("Mode at start: {}", mode.as_str());
     let bridge_state = Arc::new(Mutex::new(BridgeState {
         modhost: ModHostClient::disconnected(),
         audio_engine,
-        mode: mode::Mode::Studio,
+        mode,
         modui_owns_modhost: false,
         selected_snapshot: 0,
         sysex_tx: None,
@@ -115,6 +117,7 @@ async fn main() {
     {
         let mut state = bridge_state.lock().await;
         state.sysex_tx = Some(sysex_tx.clone());
+        state.announce_mode();
     }
 
     // Forward MIDI output channel to JACK.
@@ -152,7 +155,7 @@ async fn main() {
                         tokio::spawn(async move {
                             let mut state = bridge.lock().await;
                             if state.mode == target_mode {
-                                return; // already in requested mode, no-op
+                                return;
                             }
                             match target_mode {
                                 mode::Mode::Gig => {
@@ -161,11 +164,17 @@ async fn main() {
                                         .status();
                                     match result {
                                         Ok(s) if s.success() => {
-                                            state.mode = mode::Mode::Gig;
+                                            state.set_mode(mode::Mode::Gig);
                                             info!("Mode: gig (triggered by controller SysEx)");
                                         }
-                                        Ok(s) => warn!("systemctl isolate gig failed: {}", s),
-                                        Err(e) => warn!("systemctl isolate gig error: {e}"),
+                                        Ok(s) => {
+                                            warn!("systemctl isolate gig failed: {}", s);
+                                            state.announce_mode();
+                                        }
+                                        Err(e) => {
+                                            warn!("systemctl isolate gig error: {e}");
+                                            state.announce_mode();
+                                        }
                                     }
                                 }
                                 mode::Mode::Studio => {
@@ -182,11 +191,17 @@ async fn main() {
                                                 1000,
                                             ))
                                             .await;
-                                            state.mode = mode::Mode::Studio;
+                                            state.set_mode(mode::Mode::Studio);
                                             info!("Mode: studio (triggered by controller SysEx)");
                                         }
-                                        Ok(s) => warn!("systemctl isolate dev failed: {}", s),
-                                        Err(e) => warn!("systemctl isolate dev error: {e}"),
+                                        Ok(s) => {
+                                            warn!("systemctl isolate dev failed: {}", s);
+                                            state.announce_mode();
+                                        }
+                                        Err(e) => {
+                                            warn!("systemctl isolate dev error: {e}");
+                                            state.announce_mode();
+                                        }
                                     }
                                 }
                             }

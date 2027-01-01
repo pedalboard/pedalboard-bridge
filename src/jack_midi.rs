@@ -28,6 +28,8 @@ pub struct JackMidi {
     out_tx: Mutex<Option<mpsc::UnboundedSender<MidiMessage>>>,
     /// Current MIDI connection state (for the status endpoint).
     connection_info: Mutex<MidiConnectionInfo>,
+    /// Sent to the device each time it is connected.
+    greeting: Mutex<MidiMessage>,
 }
 
 /// An active client of a running JACK server.
@@ -131,7 +133,7 @@ impl JackMidi {
 
             *self.out_tx.lock().unwrap() = Some(out_tx);
             connection
-                .keep_ports_connected(pattern.as_deref(), &self.connection_info)
+                .keep_ports_connected(pattern.as_deref(), self)
                 .await;
             *self.out_tx.lock().unwrap() = None;
             *self.connection_info.lock().unwrap() = MidiConnectionInfo::default();
@@ -149,6 +151,12 @@ impl JackMidi {
     /// Query the current MIDI port connection state.
     pub fn connection_info(&self) -> MidiConnectionInfo {
         self.connection_info.lock().unwrap().clone()
+    }
+
+    /// Send this message now, and again each time the device is connected.
+    pub fn announce(&self, data: &[u8]) {
+        *self.greeting.lock().unwrap() = data.to_vec();
+        self.send(data);
     }
 
     /// Queue a MIDI message for output on the next process cycle.
@@ -262,7 +270,7 @@ impl Connection {
     /// disappears, or when another client removes the connection: mod-host
     /// disconnects all MIDI devices when MOD UI starts. Falls back to a 10s poll
     /// as safety net.
-    async fn keep_ports_connected(&self, pattern: Option<&str>, info: &Mutex<MidiConnectionInfo>) {
+    async fn keep_ports_connected(&self, pattern: Option<&str>, midi: &JackMidi) {
         let in_target = format!("{}:midi_in", self.client_name);
         let out_source = format!("{}:midi_out", self.client_name);
         let mut connected = MidiConnectionInfo::default();
@@ -293,6 +301,8 @@ impl Connection {
                     } else if self.connect(&out_source, &playback) {
                         info!("MIDI auto-connected: {} → {}", out_source, playback);
                         now.output_port = Some(playback);
+                        let greeting = midi.greeting.lock().unwrap().clone();
+                        midi.send(&greeting);
                     }
                 }
 
@@ -303,7 +313,7 @@ impl Connection {
                     info!("MIDI output disconnected (waiting for reconnect...)");
                 }
                 connected = now;
-                *info.lock().unwrap() = connected.clone();
+                *midi.connection_info.lock().unwrap() = connected.clone();
             }
 
             // Wait for a port change, the safety net, or the end of the server.
