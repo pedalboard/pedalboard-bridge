@@ -60,6 +60,8 @@ impl Mode {
 pub struct BridgeState {
     pub modhost: ModHostClient,
     pub audio_engine: Option<AudioEngine>,
+    /// Why the configured rig file can't be used.
+    pub audio_error: Option<String>,
     pub mode: Mode,
     /// The new mode while it is changing. Can be read while the state is locked.
     pub switching: Arc<std::sync::Mutex<Option<Mode>>>,
@@ -78,9 +80,17 @@ impl BridgeState {
     /// `modui_owns_modhost` can still be set for a moment after MOD UI has stopped.
     pub fn rig_ready(&self) -> bool {
         (self.mode == Mode::Studio && self.modui_owns_modhost)
-            || self.audio_engine.as_ref().is_none_or(|engine| {
-                self.modhost.is_connected() && engine.active_snapshot_name().is_some()
-            })
+            || (self.audio_problem().is_none()
+                && self.audio_engine.as_ref().is_none_or(|engine| {
+                    self.modhost.is_connected() && engine.active_snapshot_name().is_some()
+                }))
+    }
+
+    /// What is wrong with the rig file or its amp models. None without a configured rig.
+    pub fn audio_problem(&self) -> Option<&str> {
+        self.audio_error
+            .as_deref()
+            .or_else(|| self.audio_engine.as_ref()?.problem())
     }
 
     /// Switch the system to this mode. Takes a few seconds.
@@ -207,6 +217,43 @@ pub async fn handle_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::AudioConfig;
+
+    fn state(audio_path: Option<&Path>) -> BridgeState {
+        let audio = audio_path.map(AudioConfig::load).transpose();
+        BridgeState {
+            modhost: ModHostClient::disconnected(),
+            audio_error: audio.as_ref().err().cloned(),
+            audio_engine: audio.ok().flatten().map(AudioEngine::new),
+            mode: Mode::Gig,
+            switching: Default::default(),
+            modui_owns_modhost: false,
+            selected_snapshot: 0,
+            sysex_tx: None,
+            jack: Default::default(),
+        }
+    }
+
+    #[test]
+    fn ready_without_a_configured_rig() {
+        let state = state(None);
+        assert!(state.rig_ready());
+        assert_eq!(state.audio_problem(), None);
+    }
+
+    #[test]
+    fn missing_rig_file_is_a_problem() {
+        let mut state = state(Some(Path::new("/nowhere/my-rig.yaml")));
+        assert!(!state.rig_ready());
+        let problem = state.audio_problem().unwrap();
+        assert!(problem.starts_with("/nowhere/my-rig.yaml: No such file"));
+
+        // MOD UI has its own rig.
+        state.mode = Mode::Studio;
+        state.modui_owns_modhost = true;
+        assert!(state.rig_ready());
+        assert!(state.audio_problem().is_some());
+    }
 
     #[test]
     fn mode_from_default_target() {

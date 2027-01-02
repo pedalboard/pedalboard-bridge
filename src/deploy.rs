@@ -99,6 +99,7 @@ pub async fn handle_deploy(State(state): State<Arc<Mutex<BridgeState>>>, body: S
                             .await;
                     }
                     bridge.audio_engine = Some(engine);
+                    bridge.audio_error = None;
                 }
                 Err(e) => {
                     let _ = tx.send(format!("audio: parse error: {e}\n")).await;

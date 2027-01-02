@@ -88,48 +88,40 @@ pub struct ExpressionTarget {
 impl AudioConfig {
     /// Load audio configuration from a YAML file.
     /// Supports both standalone audio config and setlist with embedded audio section.
-    pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let data = std::fs::read_to_string(path)?;
-
-        // Try as standalone audio config.
-        if let Ok(config) = serde_yaml::from_str::<AudioConfig>(&data) {
-            return Ok(config);
-        }
-
-        // Try as a setlist with audio section.
-        #[derive(Deserialize)]
-        struct SetlistWrapper {
-            audio: Option<AudioConfig>,
-        }
-        if let Ok(wrapper) = serde_yaml::from_str::<SetlistWrapper>(&data)
-            && let Some(config) = wrapper.audio
-        {
-            return Ok(config);
-        }
-
-        Err(format!("Failed to parse audio config from {}", path.display()).into())
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let data = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::load_from_str(&data).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Load audio configuration from a YAML string.
     pub fn load_from_str(data: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         // Try as standalone audio config.
-        if let Ok(config) = serde_yaml::from_str::<AudioConfig>(data) {
-            return Ok(config);
-        }
+        let error = match serde_yaml::from_str::<AudioConfig>(data) {
+            Ok(config) => return Ok(config),
+            Err(e) => e,
+        };
 
         // Try as a setlist with audio section.
         #[derive(Deserialize)]
         struct SetlistWrapper {
             audio: Option<AudioConfig>,
         }
-        if let Ok(wrapper) = serde_yaml::from_str::<SetlistWrapper>(data)
-            && let Some(config) = wrapper.audio
-        {
-            return Ok(config);
-        }
-
-        Err("Failed to parse audio config from string".into())
+        // Without an audio section, the error of the standalone config is the useful one.
+        let wrapper: SetlistWrapper = serde_yaml::from_str(data)?;
+        wrapper.audio.ok_or_else(|| error.into())
     }
+
+    /// The first amp model that can't be read.
+    fn find_problem(&self) -> Option<String> {
+        let models = self.plugins.iter().filter_map(|p| p.model.as_deref());
+        models.filter_map(|model| check_model(model).err()).next()
+    }
+}
+
+fn check_model(path: &str) -> Result<(), String> {
+    std::fs::File::open(path)
+        .map(drop)
+        .map_err(|e| format!("{path}: {e}"))
 }
 
 /// How long plugins take to change a parameter smoothly.
@@ -163,14 +155,18 @@ pub struct AudioEngine {
     pub config: AudioConfig,
     active_snapshot: Option<String>,
     rig_loaded: bool,
+    /// An amp model that couldn't be read when it was checked last.
+    problem: Option<String>,
 }
 
 impl AudioEngine {
     pub fn new(config: AudioConfig) -> Self {
+        let problem = config.find_problem();
         Self {
             config,
             active_snapshot: None,
             rig_loaded: false,
+            problem,
         }
     }
 
@@ -188,6 +184,11 @@ impl AudioEngine {
         }
     }
 
+    /// Why a part of the rig doesn't work: an amp model that can't be read.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
     /// Forget the loaded rig, e.g. because mod-host was restarted.
     pub fn reset(&mut self) {
         self.rig_loaded = false;
@@ -203,6 +204,7 @@ impl AudioEngine {
 
         // A failure below leaves an incomplete rig.
         self.reset();
+        self.problem = self.config.find_problem();
 
         // Remove any existing plugins.
         modhost.remove_all().await?;
@@ -228,6 +230,11 @@ impl AudioEngine {
         // Load AIDA-X models via preset_load.
         for plugin in &self.config.plugins {
             if let Some(model) = &plugin.model {
+                // mod-host doesn't report a missing file.
+                if let Err(e) = check_model(model) {
+                    warn!("Audio: model for instance {} not loaded: {e}", plugin.id);
+                    continue;
+                }
                 // Generate and register a preset bundle for this model.
                 let bundle_path = format!("/tmp/pedalboard-model-{}.lv2", plugin.id);
                 Self::create_model_bundle(&bundle_path, plugin.id, &plugin.uri, model)?;
@@ -644,6 +651,32 @@ presets:
         ]);
         assert_eq!(now, ["pre", "bass", "amount"]);
         assert!(later.is_empty());
+    }
+
+    #[test]
+    fn load_errors_name_the_place() {
+        let error = |yaml| AudioConfig::load_from_str(yaml).unwrap_err().to_string();
+        assert!(error("plugins: []\nconnections: []\n").contains("missing field `snapshots`"));
+        let wrong_id = "audio:\n  plugins:\n    - id: x\n      uri: y\n";
+        assert!(error(wrong_id).contains("line 3"), "{}", error(wrong_id));
+        assert!(error("presets: []\n").contains("missing field `plugins`"));
+    }
+
+    #[test]
+    fn missing_amp_model_is_a_problem() {
+        let mut config = sample_config();
+        let engine = AudioEngine::new(config.clone());
+        assert!(
+            engine
+                .problem()
+                .unwrap()
+                .starts_with("/models/clean.json: ")
+        );
+
+        for plugin in &mut config.plugins {
+            plugin.model = plugin.model.as_ref().map(|_| "/dev/null".to_string());
+        }
+        assert_eq!(AudioEngine::new(config).problem(), None);
     }
 
     #[test]
