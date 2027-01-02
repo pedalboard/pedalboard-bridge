@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -132,6 +132,32 @@ impl AudioConfig {
     }
 }
 
+/// How long plugins take to change a parameter smoothly.
+const SMOOTHING_TIME: Duration = Duration::from_millis(100);
+
+struct ParamChange<'a> {
+    id: u32,
+    param: &'a str,
+    from: f64,
+    to: f64,
+}
+
+/// Split into changes to make now, and changes to make after a pause.
+///
+/// Plugins change their parameters gradually. If one gain of an amp goes up while another
+/// goes down, both are high for a moment, which is a loud bang. So a plugin with changes
+/// in both directions gets the lower values first.
+fn split_changes(changes: Vec<ParamChange>) -> (Vec<ParamChange>, Vec<ParamChange>) {
+    let lowered: HashSet<u32> = changes
+        .iter()
+        .filter(|c| c.to < c.from)
+        .map(|c| c.id)
+        .collect();
+    changes
+        .into_iter()
+        .partition(|c| c.to <= c.from || !lowered.contains(&c.id))
+}
+
 /// Audio engine — manages the rig lifecycle and snapshot switching.
 pub struct AudioEngine {
     pub config: AudioConfig,
@@ -226,7 +252,8 @@ impl AudioEngine {
         Ok(())
     }
 
-    /// Switch to a named snapshot (instant: bypass + param_set only).
+    /// Switch to a named snapshot (bypass + param_set only). Instant, except for the pause
+    /// explained at `split_changes`.
     pub async fn switch_snapshot(
         &mut self,
         modhost: &mut ModHostClient,
@@ -255,6 +282,7 @@ impl AudioEngine {
 
         info!("Audio: switching to snapshot '{}'", snapshot_name);
 
+        let mut changes = Vec::new();
         for (id_str, state) in &snapshot.state {
             let id: u32 = match id_str.parse() {
                 Ok(id) => id,
@@ -266,10 +294,31 @@ impl AudioEngine {
                 modhost.bypass(id, bypassed).await?;
             }
 
-            // Set parameters.
-            for (param, value) in &state.params {
-                modhost.param_set(id, param, *value).await?;
+            for (param, &to) in &state.params {
+                // Ask mod-host, because pedals change parameters too.
+                let from = modhost.param_get(id, param).await.unwrap_or(to);
+                changes.push(ParamChange {
+                    id,
+                    param,
+                    from,
+                    to,
+                });
             }
+        }
+
+        let (now, later) = split_changes(changes);
+        for change in &now {
+            modhost
+                .param_set(change.id, change.param, change.to)
+                .await?;
+        }
+        if !later.is_empty() {
+            sleep(SMOOTHING_TIME).await;
+        }
+        for change in &later {
+            modhost
+                .param_set(change.id, change.param, change.to)
+                .await?;
         }
 
         self.active_snapshot = Some(snapshot_name.to_string());
@@ -560,6 +609,41 @@ presets:
         let config = wrapper.audio.unwrap();
         assert_eq!(config.plugins.len(), 1);
         assert_eq!(config.snapshots[0].name, "Default");
+    }
+
+    /// The names of the parameters to change now and later.
+    fn split(changes: &[(u32, &'static str, f64, f64)]) -> (Vec<&'static str>, Vec<&'static str>) {
+        let changes = changes
+            .iter()
+            .map(|&(id, param, from, to)| ParamChange {
+                id,
+                param,
+                from,
+                to,
+            })
+            .collect();
+        let (now, later) = split_changes(changes);
+        let names = |changes: Vec<ParamChange<'static>>| changes.iter().map(|c| c.param).collect();
+        (names(now), names(later))
+    }
+
+    #[test]
+    fn raises_after_lowering_in_the_same_plugin() {
+        let to_lead = [(0, "pre", -10.0, 16.0), (0, "master", 8.2, -20.0)];
+        assert_eq!(split(&to_lead), (vec!["master"], vec!["pre"]));
+        let to_clean = [(0, "pre", 16.0, -10.0), (0, "master", -20.0, 8.2)];
+        assert_eq!(split(&to_clean), (vec!["pre"], vec!["master"]));
+    }
+
+    #[test]
+    fn no_pause_without_opposite_changes() {
+        let (now, later) = split(&[
+            (0, "pre", 0.0, 5.0),
+            (0, "bass", 0.5, 0.5),
+            (1, "amount", 0.5, 0.2),
+        ]);
+        assert_eq!(now, ["pre", "bass", "amount"]);
+        assert!(later.is_empty());
     }
 
     #[test]
