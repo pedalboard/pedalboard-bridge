@@ -72,6 +72,7 @@ async fn main() {
     }
 
     // 2. Load audio config.
+    let mut audio_error = None;
     let audio_engine = if let Some(ref audio_path) = args.audio {
         match AudioConfig::load(audio_path) {
             Ok(config) => {
@@ -83,6 +84,7 @@ async fn main() {
             }
             Err(e) => {
                 warn!("Audio config: {e} (audio disabled)");
+                audio_error = Some(e);
                 None
             }
         }
@@ -96,6 +98,7 @@ async fn main() {
     let bridge_state = Arc::new(Mutex::new(BridgeState {
         modhost: ModHostClient::disconnected(),
         audio_engine,
+        audio_error,
         mode,
         switching: Default::default(),
         modui_owns_modhost: false,
@@ -352,6 +355,7 @@ async fn handle_status(
             "owner": if bridge.modui_owns_modhost { "modui" } else { "bridge" },
         },
         "audio": audio,
+        "audio_error": bridge.audio_problem(),
     }))
 }
 
