@@ -22,8 +22,6 @@ jobs:
 
   build-arm64:
     runs-on: ubuntu-24.04-arm
-    outputs:
-      deb: ${{ steps.package.outputs.deb }}
     container:
       image: debian:bookworm
       env:
@@ -57,13 +55,11 @@ jobs:
         run: cp target/release/pedalboard-bridge target/release/pedalboard-bridge-arm64
 
       - name: Build .deb
-        id: package
         run: |
           cp target/release/pedalboard-bridge pedalboard-bridge
           dpkg-buildpackage -us -uc -b
           mkdir -p dist
           mv ../pedalboard-bridge_*.deb dist/
-          echo "deb=$(basename dist/*.deb)" >> "$GITHUB_OUTPUT"
           cp target/release/pedalboard-bridge-arm64 dist/
 
       - uses: actions/upload-artifact@v4
@@ -93,7 +89,8 @@ jobs:
             dist/pedalboard-bridge-arm64
 
   clean-latest:
-    # Each build has its own file name, so the previous .deb must be removed
+    # Each build has its own file name, so older .debs must be removed. The newest one may
+    # come from another build that runs at the same time.
     needs: build-arm64
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -102,10 +99,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          DEB: ${{ needs.build-arm64.outputs.deb }}
         run: |
           assets=$(gh release view latest --json assets -q '.assets[].name')
-          grep -qxF "$DEB" <<< "$assets"
-          grep '\.deb$' <<< "$assets" | grep -vxF "$DEB" | while read -r old; do
-            gh release delete-asset latest "$old" --yes
+          grep '^pedalboard-bridge_.*\.deb$' <<< "$assets" | sort -V | head -n -1 | while read -r old; do
+            gh release delete-asset latest "$old" --yes || echo "$old was already removed"
           done
