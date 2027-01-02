@@ -611,9 +611,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "led-ring"
-version = "0.1.1"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0dbdc27542c0d9de05547ad31dfd32c1bd4e2147e095497f2bb81e8c646eb4e2"
+checksum = "9989ecf7460df013e1e0e89969f86d4ab5161e22e8fd82c5451a2989c2d9355f"
 dependencies = [
  "serde",
 ]
@@ -664,7 +664,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "midi-controller"
 version = "0.7.1"
-source = "git+https://github.com/pedalboard/midi-controller#8f95a962f88ead337a1ced6bf870fc2a5b63050c"
+source = "git+https://github.com/pedalboard/midi-controller#a8f3bcb1e93479fd40058410ad8df327c977b3cd"
 dependencies = [
  "bitflags 2.13.0",
  "heapless 0.9.3",
@@ -779,7 +779,7 @@ dependencies = [
 [[package]]
 name = "pedalboard-config"
 version = "0.1.0"
-source = "git+https://github.com/pedalboard/pedalboard-config#a8d379670909e341068bfda89b5115c0207b2deb"
+source = "git+https://github.com/pedalboard/pedalboard-config#9362ab5c0b8090ad379ec621279c6b69605289f6"
 dependencies = [
  "heapless 0.9.3",
  "midi-controller",

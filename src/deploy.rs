@@ -12,17 +12,23 @@ use tokio_stream::StreamExt;
 
 use pedalboard_config::{
     Setlist,
+    compile::compile,
     convert::{yaml_global_to_protocol, yaml_to_presets},
     validate::validate,
 };
 
 use crate::mode::BridgeState;
 
+/// Parse a setlist and add the buttons for the sounds, like pedalboard-cli does (ADR 005).
+fn parse_setlist(yaml: &str) -> Result<Setlist, serde_yaml::Error> {
+    Ok(compile(serde_yaml::from_str(yaml)?).setlist)
+}
+
 /// Handler for POST /deploy — accepts a full setlist YAML, validates, and deploys.
 /// Returns a streaming text response with progress updates per line.
 pub async fn handle_deploy(State(state): State<Arc<Mutex<BridgeState>>>, body: String) -> Response {
     // Parse YAML.
-    let setlist: Setlist = match serde_yaml::from_str(&body) {
+    let setlist = match parse_setlist(&body) {
         Ok(s) => s,
         Err(e) => {
             return (
@@ -214,4 +220,37 @@ pub async fn handle_deploy(State(state): State<Arc<Mutex<BridgeState>>>, body: S
         .header(header::TRANSFER_ENCODING, "chunked")
         .body(Body::from_stream(stream))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setlist_gets_buttons_for_the_sounds() {
+        let setlist = parse_setlist(
+            r#"
+audio:
+  plugins: []
+  connections: []
+  snapshots: [{ name: "Clean", state: {} }, { name: "Lead", state: {} }]
+presets:
+  - { name: "Generated", audio_snapshot: "Clean" }
+  - name: "Own"
+    buttons:
+      F: { label: "Solo", audio_snapshot: "Lead" }
+"#,
+        )
+        .unwrap();
+        assert!(validate(&setlist).is_empty());
+
+        let presets = yaml_to_presets(&setlist);
+        let lead = midi_controller::config::Action::program_change(1, 16).unwrap();
+        assert_eq!(presets[0].buttons[1].label.as_str(), "Lead");
+        assert_eq!(
+            presets[0].buttons[1].on_press.as_slice(),
+            std::slice::from_ref(&lead)
+        );
+        assert_eq!(presets[1].buttons[5].on_press.as_slice(), [lead]);
+    }
 }
