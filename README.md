@@ -84,4 +84,4 @@ MIDI Program Change from the controller triggers `switch_patch` → removes curr
 
 ## License
 
-GPL
+[GPL-3.0](LICENSE)
